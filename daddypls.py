@@ -1,0 +1,295 @@
+import time
+import numpy as np
+import cv2
+from dataclasses import dataclass
+from ultralytics import YOLO
+from gpiozero import Motor
+from picamera2 import Picamera2
+
+# =========================================================
+# 0) PARAMETERS
+# =========================================================
+
+# --- Hardware Pins ---
+MOTOR_L_FWD = 4
+MOTOR_L_BWD = 14
+MOTOR_R_FWD = 17
+MOTOR_R_BWD = 27
+
+# --- Camera ---
+FRAME_W, FRAME_H = 640, 480
+# Use top 55% masking to remove background noise
+ROI_TOP = int(FRAME_H * 0.55)
+
+# --- HSV Thresholds ---
+YELLOW_LO = (15, 80, 80)
+YELLOW_HI = (40, 255, 255)
+WHITE_LO = (0, 0, 180)   
+WHITE_HI = (179, 60, 255) 
+
+# --- Edge/Hough ---
+CANNY_LO, CANNY_HI = 30, 100
+HOUGH_RHO, HOUGH_THETA, HOUGH_THRESH = 1, np.pi/180, 10
+HOUGH_MIN_LINE, HOUGH_MAX_GAP = 10, 30
+
+# --- Control Logic ---
+LANE_WIDTH_PX = 320 # Adjusted based on typical track width
+KP_LANE, KD_LANE = 0.0040, 0.0015
+MAX_TURN = 0.40
+
+KP_AVOID, KD_AVOID = 0.0060, 0.0020
+MAX_AVOID = 0.50
+
+BASE_SPEED = 0.35
+MIN_SPEED = 0.20
+CURVE_SLOW_K = 0.002
+
+# --- MIO Logic ---
+SLOW_BOTTOMY = int(FRAME_H * 0.70)
+STOP_BOTTOMY = int(FRAME_H * 0.88)
+OBSTACLE_CLASSES = {"person", "bottle", "chair", "stop sign", "traffic cone", "cup"}
+
+# --- Kalman ---
+IOU_MATCH_THRESH = 0.25
+MAX_TRACK_AGE = 5
+KALMAN_Q = 1e-2
+KALMAN_R = 2e-1
+
+
+# =========================================================
+# 1) HARDWARE & HELPER CLASSES
+# =========================================================
+motor_left = Motor(forward=MOTOR_L_FWD, backward=MOTOR_L_BWD)
+motor_right = Motor(forward=MOTOR_R_FWD, backward=MOTOR_R_BWD)
+
+def set_motor_speeds(left: float, right: float):
+    left = max(min(left, 1.0), -1.0)
+    right = max(min(right, 1.0), -1.0)
+    if left >= 0: motor_left.forward(left)
+    else: motor_left.backward(-left)
+    if right >= 0: motor_right.forward(right)
+    else: motor_right.backward(-right)
+
+class PD:
+    def __init__(self, kp, kd, out_clip): 
+        self.kp, self.kd, self.out_clip = kp, kd, out_clip
+        self.last_err, self.last_t = 0.0, time.time()
+    def step(self, err):
+        t = time.time(); dt = max(t - self.last_t, 1e-3)
+        out = float(np.clip(self.kp * err + self.kd * (err - self.last_err)/dt, -self.out_clip, self.out_clip))
+        self.last_err, self.last_t = err, t
+        return out
+
+class Kalman2D:
+    def __init__(self, x, y): 
+        self.x, self.P = np.array([x, y, 0, 0], dtype=np.float32), np.eye(4, dtype=np.float32)*10
+    def predict(self, dt): 
+        F=np.eye(4, dtype=np.float32); F[0,2]=dt; F[1,3]=dt
+        self.x=F@self.x; self.P=F@self.P@F.T + np.eye(4, dtype=np.float32)*KALMAN_Q
+    def update(self, mx, my): 
+        H=np.zeros((2,4), dtype=np.float32); H[0,0]=1; H[1,1]=1
+        y=np.array([mx, my], dtype=np.float32)-(H@self.x); S=H@self.P@H.T + np.eye(2, dtype=np.float32)*KALMAN_R
+        K=self.P@H.T@np.linalg.inv(S); self.x+=K@y; self.P=(np.eye(4)-K@H)@self.P
+    @property
+    def pos(self): return float(self.x[0]), float(self.x[1])
+
+@dataclass
+class Track: tid: int; kf: Kalman2D; bbox: tuple; cls_name: str; age: int=0
+
+def iou(boxA, boxB):
+    xA, yA = max(boxA[0], boxB[0]), max(boxA[1], boxB[1])
+    xB, yB = min(boxA[2], boxB[2]), min(boxA[3], boxB[3])
+    inter = max(0, xB - xA) * max(0, yB - yA)
+    area = (boxA[2]-boxA[0])*(boxA[3]-boxA[1]) + (boxB[2]-boxB[0])*(boxB[3]-boxB[1])
+    return inter / (area - inter + 1e-6) if inter > 0 else 0
+
+
+# =========================================================
+# 2) VISION PIPELINE (AVERAGING & PERSPECTIVE CORRECT)
+# =========================================================
+def process_lanes(frame_bgr):
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    mask_y = cv2.inRange(hsv, YELLOW_LO, YELLOW_HI)
+    mask_w = cv2.inRange(hsv, WHITE_LO, WHITE_HI)
+    
+    mask_y[:ROI_TOP, :] = 0
+    mask_w[:ROI_TOP, :] = 0
+    
+    lines_y = cv2.HoughLinesP(cv2.Canny(mask_y, CANNY_LO, CANNY_HI), HOUGH_RHO, HOUGH_THETA, HOUGH_THRESH, minLineLength=HOUGH_MIN_LINE, maxLineGap=HOUGH_MAX_GAP)
+    lines_w = cv2.HoughLinesP(cv2.Canny(mask_w, CANNY_LO, CANNY_HI), HOUGH_RHO, HOUGH_THETA, HOUGH_THRESH, minLineLength=HOUGH_MIN_LINE, maxLineGap=HOUGH_MAX_GAP)
+    return lines_y, lines_w
+
+def get_average_line_params(lines):
+    """ Returns (slope, intercept) of the average line. """
+    if lines is None: return None, None
+    valid_lines, weights = [], []
+    for line in lines:
+        for x1, y1, x2, y2 in line:
+            if x2 == x1: continue
+            m = (y2 - y1) / (x2 - x1)
+            if abs(m) < 0.2: continue # Ignore horizontal noise
+            b = y1 - m * x1
+            length = np.sqrt((y2 - y1)**2 + (x2 - x1)**2)
+            valid_lines.append((m, b))
+            weights.append(length)
+    if not valid_lines: return None, None
+    valid_lines = np.array(valid_lines)
+    avg_m = np.average(valid_lines[:, 0], weights=weights)
+    avg_b = np.average(valid_lines[:, 1], weights=weights)
+    return avg_m, avg_b
+
+def get_mio_in_lane(tracks, left_params, right_params):
+    """ Identifies the closest object strictly between the angled lane lines. """
+    if not tracks: return None
+    lm, lb = left_params
+    rm, rb = right_params
+    candidates = []
+    
+    for tr in tracks:
+        obj_x, obj_y = tr.kf.pos[0], tr.bbox[3] # Bottom Y coordinate
+        
+        # Calculate Left & Right boundaries AT THE OBJECT'S Y-LEVEL
+        bound_left = (obj_y - lb) / lm if lm is not None and lm != 0 else 50
+        bound_right = (obj_y - rb) / rm if rm is not None and rm != 0 else FRAME_W - 50
+        
+        # Add a margin for safety
+        margin = 30 
+        if (obj_x > bound_left - margin) and (obj_x < bound_right + margin):
+            candidates.append(tr)
+    
+    if not candidates: return None
+    return max(candidates, key=lambda tr: tr.bbox[3]) # Return closest (largest Y)
+
+
+# =========================================================
+# 3) MAIN LOOP
+# =========================================================
+def main():
+    print("Initializing Camera...")
+    picam2 = Picamera2()
+    config = picam2.create_video_configuration(main={"size": (FRAME_W, FRAME_H), "format": "RGB888"})
+    picam2.configure(config)
+    picam2.start()
+
+    print("Loading YOLO...")
+    model = YOLO("yolov8n.pt") # Use a standard, reliable model
+
+    lane_pd = PD(KP_LANE, KD_LANE, MAX_TURN)
+    avoid_pd = PD(KP_AVOID, KD_AVOID, MAX_AVOID)
+
+    tracks, next_id = [], 1
+    last_time = time.time()
+
+    print("ROBOT READY. Press Ctrl+C to stop.")
+
+    try:
+        while True:
+            # 1. Capture
+            frame = picam2.capture_array()
+            frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            dt = max(time.time() - last_time, 1e-3)
+            last_time = time.time()
+
+            # 2. Process Lane (Get Averaged Equations)
+            lines_y, lines_w = process_lanes(frame_bgr)
+            m_right, b_right = get_average_line_params(lines_y)
+            m_left, b_left   = get_average_line_params(lines_w)
+
+            # Calculate Center for Steering (at bottom of screen)
+            y_eval = FRAME_H
+            xL = (y_eval - b_left) / m_left if (m_left and m_left != 0) else None
+            xR = (y_eval - b_right) / m_right if (m_right and m_right != 0) else None
+            
+            lane_center = None
+            if xL and xR: lane_center = (xL + xR) / 2
+            elif xL: lane_center = xL + LANE_WIDTH_PX / 2
+            elif xR: lane_center = xR - LANE_WIDTH_PX / 2
+
+            # 3. Process Objects (YOLO)
+            results = model.predict(frame_bgr, verbose=False, conf=0.4)[0]
+            dets = []
+            if results.boxes:
+                for box in results.boxes:
+                    cls_id = int(box.cls[0])
+                    name = results.names[cls_id]
+                    if name in OBSTACLE_CLASSES:
+                        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                        dets.append((name, (x1, y1, x2, y2)))
+            
+            # 4. Update Tracking
+            for tr in tracks: tr.kf.predict(dt); tr.age += 1
+            used = set()
+            for tr in tracks:
+                best_iou, best_j = 0, -1
+                for j, d in enumerate(dets):
+                    if j not in used:
+                        v = iou(tr.bbox, d[1])
+                        if v > best_iou: best_iou, best_j = v, j
+                if best_j >= 0 and best_iou >= IOU_MATCH_THRESH:
+                    tr.kf.update(0.5*(dets[best_j][1][0]+dets[best_j][1][2]), 0.5*(dets[best_j][1][1]+dets[best_j][1][3]))
+                    tr.bbox, tr.cls_name, tr.age = dets[best_j][1], dets[best_j][0], 0
+                    used.add(best_j)
+            for j, d in enumerate(dets):
+                if j not in used:
+                    tracks.append(Track(next_id, Kalman2D(0.5*(d[1][0]+d[1][2]), 0.5*(d[1][1]+d[1][3])), d[1], d[0]))
+                    next_id += 1
+            tracks = [tr for tr in tracks if tr.age <= MAX_TRACK_AGE]
+
+            # 5. Get MIO (Perspective-Correct)
+            mio = get_mio_in_lane(tracks, (m_left, b_left), (m_right, b_right))
+
+            # 6. Control Logic
+            speed, turn = 0.0, 0.0
+            if lane_center is not None:
+                err = (FRAME_W/2) - lane_center
+                steer_lane = lane_pd.step(err)
+                steer_avoid, prox = 0.0, 0.0
+                if mio:
+                    lat_dist = mio.kf.pos[0] - (FRAME_W/2)
+                    bottom = mio.bbox[3]
+                    if bottom > SLOW_BOTTOMY:
+                        prox = min(1.0, (bottom - SLOW_BOTTOMY)/(STOP_BOTTOMY - SLOW_BOTTOMY))
+                    steer_avoid = -avoid_pd.step(lat_dist * prox)
+                
+                turn = np.clip(steer_lane + steer_avoid, -MAX_TURN, MAX_TURN)
+                speed = BASE_SPEED - (CURVE_SLOW_K * abs(err))
+                if prox > 0: speed *= (1.0 - 0.8 * prox)
+                
+                if mio and mio.bbox[3] >= STOP_BOTTOMY:
+                    speed = 0.0
+                    print("STOP: MIO Reached")
+                
+                speed = max(speed, MIN_SPEED) if speed > 0.01 else 0.0
+
+            # 7. Drive
+            set_motor_speeds(speed - turn, speed + turn)
+
+            # 8. Visualization
+            # Draw Raw Detections
+            if lines_y is not None:
+                for l in lines_y[:, 0]: cv2.line(frame_bgr, (l[0], l[1]), (l[2], l[3]), (0, 100, 100), 2)
+            if lines_w is not None:
+                for l in lines_w[:, 0]: cv2.line(frame_bgr, (l[0], l[1]), (l[2], l[3]), (100, 100, 100), 2)
+            
+            # Draw Averaged Lane Lines
+            if m_left and b_left: cv2.line(frame_bgr, (int((ROI_TOP - b_left)/m_left), ROI_TOP), (int((FRAME_H - b_left)/m_left), FRAME_H), (255, 255, 255), 3)
+            if m_right and b_right: cv2.line(frame_bgr, (int((ROI_TOP - b_right)/m_right), ROI_TOP), (int((FRAME_H - b_right)/m_right), FRAME_H), (0, 255, 255), 3)
+
+            # Draw Objects
+            for tr in tracks:
+                x1, y1, x2, y2 = map(int, tr.bbox)
+                color = (0, 255, 255) if mio and tr.tid == mio.tid else (255, 255, 255)
+                cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), color, 2)
+                if mio and tr.tid == mio.tid: cv2.putText(frame_bgr, "MIO", (x1, y1-10), 0, 0.8, color, 2)
+
+            cv2.imshow("RPi Lane Assist", frame_bgr)
+            if cv2.waitKey(1) == ord('q'): break
+
+    except KeyboardInterrupt:
+        print("Stopping...")
+    finally:
+        motor_left.stop(); motor_right.stop(); picam2.stop()
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
